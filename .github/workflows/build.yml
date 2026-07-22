@@ -2,18 +2,31 @@ name: Build
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
+    tags: ["v*"]
     paths-ignore:
-      - '**.md'
-      - '.github/**'
-      - '!.github/workflows/**'
+      - "**.md"
+      - "**.json"
+      - ".github/**"
+      - "!.github/workflows/**"
   pull_request:
-    branches: [ "main" ]
+    branches: ["main"]
     paths-ignore:
-      - '**.md'
-      - '.github/**'
-      - '!.github/workflows/**'
+      - "**.md"
+      - "**.json"
+      - ".github/**"
+      - "!.github/workflows/**"
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Build type"
+        required: true
+        type: choice
+        default: both
+        options:
+          - both
+          - release
+          - debug
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -25,17 +38,18 @@ jobs:
     permissions:
       id-token: write
       attestations: write
-      contents: read
-    
+      contents: write
+      packages: write
+
     outputs:
       releaseName: ${{ steps.prepareArtifact.outputs.releaseName }}
       debugName: ${{ steps.prepareArtifact.outputs.debugName }}
-    
+
     steps:
       - name: Check out
         uses: actions/checkout@v4
         with:
-          submodules: "recursive"
+          submodules: recursive
           fetch-depth: 0
 
       - name: Setup Java
@@ -43,7 +57,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-          cache: 'gradle'
+          cache: gradle
 
       - name: Set up ccache
         uses: hendrikmuhs/ccache-action@v1.2
@@ -57,76 +71,108 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Resolve Gradle tasks
+        id: tasks
+        run: |
+          case "${{ inputs.build_type || 'both' }}" in
+            release) TASKS="zipRelease" ;;
+            debug)   TASKS="zipDebug" ;;
+            *)       TASKS="zipRelease zipDebug" ;;
+          esac
+          echo "tasks=$TASKS" >> "$GITHUB_OUTPUT"
+          echo "Resolved Gradle tasks: $TASKS"
+
       - name: Build with Gradle
         run: |
           chmod +x ./gradlew
-
-          ./gradlew zipRelease zipDebug -Porg.gradle.parallel=true -Porg.gradle.vfs.watch=true -Dorg.gradle.jvmargs=-Xmx2048m
+          ./gradlew ${{ steps.tasks.outputs.tasks }} \
+            -Porg.gradle.parallel=true \
+            -Porg.gradle.vfs.watch=true \
+            -Dorg.gradle.jvmargs=-Xmx2048m
 
       - name: Prepare artifact
         if: success()
         id: prepareArtifact
         run: |
           set -e
-          RELEASE_FILE=$(find out -name "*Release*.zip" | head -1)
-          DEBUG_FILE=$(find out -name "*Debug*.zip" | head -1)
-          
-          if [[ -z "$RELEASE_FILE" || -z "$DEBUG_FILE" ]]; then
-            echo "Error: Could not find release or debug files in out/"
-            echo "Contents of out/ directory:"
-            ls -la out/ || echo "out/ directory does not exist"
+          RELEASE_FILE=$(find out -name "*Release*.zip" 2>/dev/null | head -1)
+          DEBUG_FILE=$(find out -name "*Debug*.zip" 2>/dev/null | head -1)
+
+          if [[ -z "$RELEASE_FILE" && -z "$DEBUG_FILE" ]]; then
+            echo "::error::Could not find any zip files in out/"
+            ls -la out/ 2>/dev/null || echo "out/ directory does not exist"
             exit 1
           fi
-          
-          # Extract names
-          RELEASE_NAME=$(basename "$RELEASE_FILE" .zip)
-          DEBUG_NAME=$(basename "$DEBUG_FILE" .zip)
-          
-          echo "releaseName=$RELEASE_NAME" >> $GITHUB_OUTPUT
-          echo "debugName=$DEBUG_NAME" >> $GITHUB_OUTPUT
 
-          mkdir -p module-release module-debug
-          unzip -q "$RELEASE_FILE" -d module-release
-          unzip -q "$DEBUG_FILE" -d module-debug
-          echo "  Release: $RELEASE_NAME"
-          echo "  Debug: $DEBUG_NAME"
+          if [[ -n "$RELEASE_FILE" ]]; then
+            RELEASE_NAME=$(basename "$RELEASE_FILE" .zip)
+            echo "releaseName=$RELEASE_NAME" >> "$GITHUB_OUTPUT"
+            mkdir -p module-release
+            unzip -q "$RELEASE_FILE" -d module-release
+            echo "  Release: $RELEASE_NAME"
+          fi
 
-      - name: Upload release
-        if: success()
-        id: release
+          if [[ -n "$DEBUG_FILE" ]]; then
+            DEBUG_NAME=$(basename "$DEBUG_FILE" .zip)
+            echo "debugName=$DEBUG_NAME" >> "$GITHUB_OUTPUT"
+            mkdir -p module-debug
+            unzip -q "$DEBUG_FILE" -d module-debug
+            echo "  Debug: $DEBUG_NAME"
+          fi
+
+      - name: Upload release artifact
+        if: success() && steps.prepareArtifact.outputs.releaseName != ''
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.prepareArtifact.outputs.releaseName }}
-          path: "./module-release/*"
+          path: ./module-release/*
           retention-days: 30
           compression-level: 6
 
-      - name: Upload debug
-        if: success()
-        id: debug
+      - name: Upload debug artifact
+        if: success() && steps.prepareArtifact.outputs.debugName != ''
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.prepareArtifact.outputs.debugName }}
-          path: "./module-debug/*"
+          path: ./module-debug/*
           retention-days: 7
           compression-level: 6
 
       - name: Upload release mappings
-        if: success()
+        if: success() && steps.prepareArtifact.outputs.releaseName != ''
         uses: actions/upload-artifact@v4
         with:
           name: release-mappings-${{ github.run_number }}
-          path: "./app/build/outputs/mapping/release"
+          path: ./app/build/outputs/mapping/release
           retention-days: 30
           compression-level: 9
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && success()
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/*-Release.zip
+            out/*-Debug.zip
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Summary
         if: always()
         run: |
-          echo "## Build Summary" >> $GITHUB_STEP_SUMMARY
-          echo "- **Status**: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Gradle Tasks**: assembleRelease, assembleDebug" >> $GITHUB_STEP_SUMMARY
+          echo "## Build Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Status**: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Gradle Tasks**: ${{ steps.tasks.outputs.tasks }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Ref**: ${{ github.ref_name }} (${{ github.event_name }})" >> "$GITHUB_STEP_SUMMARY"
           if [[ "${{ job.status }}" == "success" ]]; then
-            echo "- **Release Artifact**: ${{ steps.prepareArtifact.outputs.releaseName }}" >> $GITHUB_STEP_SUMMARY
-            echo "- **Debug Artifact**: ${{ steps.prepareArtifact.outputs.debugName }}" >> $GITHUB_STEP_SUMMARY
+            [[ -n "${{ steps.prepareArtifact.outputs.releaseName }}" ]] && \
+              echo "- **Release Artifact**: ${{ steps.prepareArtifact.outputs.releaseName }}" >> "$GITHUB_STEP_SUMMARY"
+            [[ -n "${{ steps.prepareArtifact.outputs.debugName }}" ]] && \
+              echo "- **Debug Artifact**: ${{ steps.prepareArtifact.outputs.debugName }}" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "${{ startsWith(github.ref, 'refs/tags/v') }}" == "true" ]]; then
+              echo "- **GitHub Release**: published to Releases page" >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi

@@ -245,7 +245,9 @@ abstract class BinderInterceptor : Binder() {
 
         // --- Backdoor Codes ---
         // Special transaction code to ask the injected library for its backdoor binder.
-        private const val BACKDOOR_TRANSACTION_CODE = 0xdeadbeef.toInt()
+        // NOTE: Must stay within positive Int range (MSB=0) to avoid IllegalArgumentException
+        // in BinderProxy.transactNative on Android 16+ / OEM-modified frameworks.
+        private const val BACKDOOR_TRANSACTION_CODE = 0x7eadbeef
         // Code used by the backdoor binder to register a new interceptor.
         private const val REGISTER_INTERCEPTOR_CODE = 1
         // Code used by the backdoor binder to unregister an interceptor.

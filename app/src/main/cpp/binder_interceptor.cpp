@@ -138,7 +138,10 @@ constexpr uint32_t kActionOverrideReply = 3;
 constexpr uint32_t kActionOverrideData = 4;
 constexpr uint32_t kActionContinueAndSkipPost = 5;
 
-constexpr uint32_t kBackdoorCode = 0xdeadbeef;
+// Must match BinderInterceptor.kt BACKDOOR_TRANSACTION_CODE.
+// Use a value with MSB=0 (positive as Java int) to avoid IllegalArgumentException
+// in BinderProxy.transactNative on Android 16+ / OEM-modified frameworks.
+constexpr uint32_t kBackdoorCode = 0x7eadbeef;
 
 // Strings for LibBinder hooks
 constexpr std::string_view kBinderLibName = "/libbinder.so";
